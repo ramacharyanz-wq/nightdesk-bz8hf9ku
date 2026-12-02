@@ -207,7 +207,7 @@
   /* ---------- detail ---------- */
   const KIND = { terminal: 'Not in Opera', double: 'Double charge', opera: 'Not on terminal', declined: 'Declined on terminal', missing: 'Not in export', dup: 'Shown twice', tip: 'Tip not in Opera', prior: 'Posted a day late', amount: 'Wrong amount', correction: 'Correction' };
   // An item that a later D140 shows was posted (or reversed) afterwards.
-  const kindOf = e => e.late ? (e.kind === 'amount' ? 'Corrected later' : e.row.side === 'T' ? 'Posted late' : 'Reversed later') : KIND[e.kind];
+  const kindOf = e => e.late ? (e.kind === 'amount' ? 'Corrected later' : e.row.side === 'T' ? 'Posted late' : 'Reversed later') : e.chain ? 'Changed after payment' : KIND[e.kind];
   function fixCard(e) {
     const x = e.row, T = x.side === 'T', P = e.pair || (T ? e.late : null); // P: the Opera posting a tip charge (or a late posting) matched
     const term = T ? `<div class="loc">${ic.pos(18)}<div><div class="k">${esc(x.tn || "Terminal " + x.term)}</div><div class="v">${esc(x.time)} · ${esc(x.type)} ••${esc(x.l4)} · RRN ${esc(x.rrn)}</div></div></div>` : `<div class="loc none">${ic.pos(18)}<div>No terminal transaction</div></div>`;
@@ -253,7 +253,7 @@
   // Every difference on the To fix tab, in the order the cards are shown.
   const exTone = e => e.kind === 'dup' || !cents(e.effect) ? 'check' : vc(e.effect);
   const exItem = e => { const x = e.row; return { label: kindOf(e), tone: e.settled ? 'check' : exTone(e), amt: x.amt, sub: e.kind === 'dup' ? 'counted once' : 'variance ' + money(e.effect, true), hint: e.hint,
-    T: x.side === 'T' ? [x] : x.prior ? [x.prior] : [], D: x.side === 'D' ? (e.late ? [x, e.late] : e.pairD ? [x, e.pairD] : [x]) : e.pair ? [e.pair] : e.late ? [e.late] : [], hl: e.kind === 'tip' ? 'tip' : 'total', tag: kindOf(e) }; };
+    T: x.side === 'T' ? [x] : x.prior ? [x.prior] : [], D: x.side === 'D' ? (e.late ? [x, e.late] : e.pairD ? [x, e.pairD] : [x]) : e.pair ? [e.pair, ...(e.chain || [])] : e.late ? [e.late] : [], hl: e.kind === 'tip' ? 'tip' : 'total', tag: kindOf(e) }; };
   const checkItem = m => ({ label: 'Check', tone: 'check', amt: m.t.reduce((a, y) => a + y.amt, 0), sub: 'balances on amount', hint: m.why + '. Confirm it is the same guest and payment.', T: m.t, D: m.d, hl: 'total', tag: 'Check' });
   function dvItems(r) {
     const { fixes, rest, late } = splitEx(r);

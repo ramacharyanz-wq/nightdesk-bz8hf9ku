@@ -8,7 +8,7 @@ const Report = (() => {
   const pn0 = n => Math.abs(n) < 0.005 ? '0.00' : (n < 0 ? '-' : '') + Math.abs(n).toLocaleString('en-NZ', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const cents = n => Math.round(n * 100);
   const KIND = { terminal: 'On terminal, not in Opera', double: 'Double charge', opera: 'In Opera, not on terminal', declined: 'Declined on terminal', missing: 'Not in export (cannot check)', tip: 'Tip not in Opera', dup: 'Shown twice in export', prior: 'Posted a day late', amount: 'Wrong amount (same card, same time)', correction: 'Correction in Opera' };
-  const kindOf = e => e.late ? (e.kind === 'amount' ? 'Corrected later (later D140)' : e.row.side === 'T' ? 'Posted late (later D140)' : 'Reversed later (later D140)') : KIND[e.kind];
+  const kindOf = e => e.late ? (e.kind === 'amount' ? 'Corrected later (later D140)' : e.row.side === 'T' ? 'Posted late (later D140)' : 'Reversed later (later D140)') : e.chain ? 'Changed in Opera after payment' : KIND[e.kind];
   const sd = b => b ? new Date(b + 'T12:00:00').toLocaleDateString('en-NZ', { day: 'numeric', month: 'short' }) : '';
 
   // Logo: two overlapping rounded squares, the matched area in amber.

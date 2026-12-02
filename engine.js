@@ -5,6 +5,24 @@ const Engine = (() => {
   const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const fmtD = s => { const m = String(s || '').match(/(\d{4})-(\d\d)-(\d\d)/); return m ? `${+m[3]} ${MON[+m[2] - 1]}` : String(s || ''); };
   const mins = t => { const m = String(t || '').match(/(\d{1,2}):(\d{2})/); return m ? (+m[1]) * 60 + (+m[2]) : 0; };
+  // A Micros check reference is the 7-digit check number + the time the check was opened (YYYYMMDDHHMMSS),
+  // e.g. 1234567 20261201 200913 = check 1234567 opened 1 Dec 20:09:13. The card is usually charged between the
+  // check opening and its Opera posting; outlets sometimes charge first and ring it up after (up to 20 min seen,
+  // 23/24 Nov and 1 Dec). So a charge inside that window is preferred, and one more than an hour before the check
+  // opened is never its payment. 1 Dec 2026: without this a posting (check opened 20:09) took the 19:32 charge
+  // that belonged to the check opened 18:44, and the wrong check was flagged.
+  const checkOf = x => { const m = String(x && x.ref || '').match(/^(\d{7})(20\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/); if (!m || +m[3] < 1 || +m[3] > 12 || +m[4] < 1 || +m[4] > 31 || +m[5] > 23 || +m[6] > 59) return null;
+    return { no: m[1], at: Date.UTC(+m[2], +m[3] - 1, +m[4], +m[5], +m[6]) / 60000, time: `${m[5]}:${m[6]}` }; };
+  const tAt = y => { const d = String(y && y.date || '').match(/^(\d{4})-(\d\d)-(\d\d)$/), t = String(y && y.time || '').match(/^(\d{1,2}):(\d\d)/); return d && t ? Date.UTC(+d[1], +d[2] - 1, +d[3], +t[1], +t[2]) / 60000 : null; };
+  const beforeOpen = (x, y) => { const c = checkOf(x), p = tAt(y); return !!c && p !== null && p < c.at - 60; };
+  const dAt = x => { const m = String(x && x.date || '').match(/^(\d\d)-(\d\d)-(\d\d)$/); return m ? tAt({ date: `20${m[3]}-${m[2]}-${m[1]}`, time: x.time }) : null; };
+  // Minutes between a charge and an Opera posting: for a Micros check, how far the charge is outside the check's
+  // open..posted window (0 inside it); otherwise the plain time gap.
+  const gap = (x, y) => { const c = checkOf(x), p = tAt(y), q = dAt(x);
+    if (c && p !== null && q !== null && c.at <= q) return p < c.at ? c.at - p : p > q ? p - q : 0;
+    return Math.abs(mins(x.time) - mins(y.time)); };
+  // Same check (Micros reference) when both have one; otherwise the same room and cashier.
+  const sameCheck = (a, b) => a.ref || b.ref ? !!a.ref && a.ref === b.ref : a.room === b.room && a.cashier === b.cashier;
 
   /* ---------- CSV ---------- */
   function parseCSV(text) {
@@ -261,25 +279,38 @@ const Engine = (() => {
       }
       let counted = t.filter(r => !(r.dupOf && dupOnce)); const dupRows = t.filter(r => r.dupOf && dupOnce);
       let tTot = counted.reduce((a, r) => a + r.amt, 0); const dTot = d.reduce((a, r) => a + r.amt, 0);
-      const matches = [], tu = new Set(counted), du = new Set(d), tips = [];
+      const matches = [], tu = new Set(counted), du = new Set(d), tips = [], offsets = [];
+      // An Opera posting reversed on tonight's D140 (same check, same amount, minus) cancels out with the reversal
+      // BEFORE matching, so the card charge stays free for the re-post. 1 Dec 2026: a posting was reversed and re-posted as
+      // a lower amount; the original had been matched to the card first, the re-post then looked unpaid and the team reversed it.
+      for (const x of [...du].filter(x => x.amt < 0).sort((a, b) => mins(a.time) - mins(b.time))) {
+        if (!du.has(x)) continue;
+        const p = [...du].filter(p => p.amt > 0 && cents(p.amt) === -cents(x.amt) && sameCheck(p, x) && mins(p.time) <= mins(x.time))
+          .sort((a, b) => mins(b.time) - mins(a.time))[0];
+        if (!p) continue;
+        const r = [...du].filter(r => r !== p && r.amt > 0 && !r.replaces && sameCheck(r, x) && cents(r.amt) !== cents(p.amt) && Math.abs(mins(r.time) - mins(x.time)) <= 10)
+          .sort((a, b) => Math.abs(mins(a.time) - mins(x.time)) - Math.abs(mins(b.time) - mins(x.time)))[0];
+        if (!r) continue; // posted and reversed with no re-post: matched as usual (the reversal may pair with a terminal refund)
+        offsets.push({ side: 'Opera', a: p, b: x }); du.delete(p); du.delete(x); r.replaces = p; r.revBy = x;
+      }
+      // Best pairs first across the whole night (not the first posting on the page taking the nearest charge).
       const pass = sameCard => {
-        for (const x of [...du]) {
-          let best = null, bd = 1e12;
-          for (const y of tu) {
-            if (cents(y.amt) !== cents(x.amt)) continue; if (sameCard && !(x.l4 && x.l4 === y.l4)) continue;
-            if (!sameCard && y.offBatch) continue; // other-night completions only count on a same-card match
-            const sc = Math.abs(mins(x.time) - mins(y.time)) + (codeType(x.code) === y.type ? 0 : 100000);
-            if (sc < bd) { bd = sc; best = y; }
-          }
-          if (best) { matches.push({ d: [x], t: [best], how: sameCard ? 'card' : 'amount' }); du.delete(x); tu.delete(best); }
+        const c = [];
+        for (const x of du) for (const y of tu) {
+          if (cents(y.amt) !== cents(x.amt)) continue; if (sameCard && !(x.l4 && x.l4 === y.l4)) continue;
+          if (!sameCard && y.offBatch) continue; // other-night completions only count on a same-card match
+          if (beforeOpen(x, y)) continue;
+          c.push({ x, y, sc: gap(x, y) + (codeType(x.code) === y.type ? 0 : 100000) });
         }
+        c.sort((a, b) => a.sc - b.sc);
+        for (const { x, y } of c) if (du.has(x) && tu.has(y)) { matches.push({ d: [x], t: [y], how: sameCard ? 'card' : 'amount' }); du.delete(x); tu.delete(y); }
       };
       // Tip on the terminal that Opera doesn't have: the charge minus Gratuity_amount equals the posting.
       const tipPass = sameCard => {
         for (const y of [...tu]) {
           if (!(y.grat > 0) || y.offBatch) continue;
           const c = [...du].filter(x => cents(x.amt) === cents(y.amt) - cents(y.grat));
-          const x = c.find(x => x.l4 && x.l4 === y.l4) || (!sameCard && c.length === 1 ? c[0] : null);
+          const x = c.find(x => x.l4 && x.l4 === y.l4) || (!sameCard && c.length === 1 && !beforeOpen(c[0], y) ? c[0] : null);
           if (x) { matches.push({ d: [x], t: [y], how: 'tip' }); tips.push({ x, y }); du.delete(x); tu.delete(y); }
         }
       };
@@ -288,7 +319,6 @@ const Engine = (() => {
       const offAll = [...tu].filter(y => y.offBatch);
       if (offAll.length) { offAll.forEach(y => tu.delete(y)); counted = counted.filter(y => !offAll.includes(y)); tTot = counted.reduce((a, r) => a + r.amt, 0); }
       const otherNight = offAll.filter(y => !y.later), completedLater = offAll.filter(y => y.later);
-      const offsets = [];
       for (const x of [...du]) {
         if (!du.has(x) || x.amt <= 0) continue;
         const y = [...du].find(z => z !== x && cents(z.amt) === -cents(x.amt) && ((x.ref && z.ref === x.ref) || (!x.ref && z.room === x.room)));
@@ -301,17 +331,25 @@ const Engine = (() => {
       }
       for (const y of [...tu]) {
         const ds = [...du]; let hit = null;
-        for (let i = 0; i < ds.length && !hit; i++) for (let j = i + 1; j < ds.length; j++) if (cents(ds[i].amt) + cents(ds[j].amt) === cents(y.amt)) { hit = [ds[i], ds[j]]; break; }
+        for (let i = 0; i < ds.length && !hit; i++) for (let j = i + 1; j < ds.length; j++) if (cents(ds[i].amt) + cents(ds[j].amt) === cents(y.amt) && !beforeOpen(ds[i], y) && !beforeOpen(ds[j], y)) { hit = [ds[i], ds[j]]; break; }
         if (hit) { matches.push({ d: hit, t: [y], how: 'split' }); hit.forEach(z => du.delete(z)); tu.delete(y); }
       }
       for (const x of [...du]) {
         const ts = [...tu]; let hit = null;
-        for (let i = 0; i < ts.length && !hit; i++) for (let j = i + 1; j < ts.length; j++) if (cents(ts[i].amt) + cents(ts[j].amt) === cents(x.amt)) { hit = [ts[i], ts[j]]; break; }
+        for (let i = 0; i < ts.length && !hit; i++) for (let j = i + 1; j < ts.length; j++) if (cents(ts[i].amt) + cents(ts[j].amt) === cents(x.amt) && !beforeOpen(x, ts[i]) && !beforeOpen(x, ts[j])) { hit = [ts[i], ts[j]]; break; }
         if (hit) { matches.push({ d: [x], t: hit, how: 'split' }); hit.forEach(z => tu.delete(z)); du.delete(x); }
       }
       // Same card, about the same time, amounts a little apart: the posting (or the charge) has the wrong amount.
       // Shown as one item with the difference, not as "not in Opera" + "not on terminal".
       const amountPairs = [];
+      // A re-post (posted, reversed, posted again for another amount on the same check) is compared with the card
+      // charge of the posting it replaced: Opera keeps the re-post, the guest paid the charge.
+      for (const x of [...du]) {
+        const p = x.replaces; if (!p) continue;
+        const y = [...tu].filter(y => cents(y.amt) === cents(p.amt) && !y.offBatch && !beforeOpen(x, y) && (!p.l4 || !y.l4 || p.l4 === y.l4))
+          .sort((a, b) => ((p.l4 && a.l4 === p.l4) ? 0 : 1e5) - ((p.l4 && b.l4 === p.l4) ? 0 : 1e5) || Math.abs(mins(a.time) - mins(p.time)) - Math.abs(mins(b.time) - mins(p.time)))[0];
+        if (y) { amountPairs.push({ x, y, re: true }); tu.delete(y); du.delete(x); }
+      }
       for (const y of [...tu]) {
         if (!(y.amt > 0) || !y.l4) continue;
         const x = [...du].filter(x => x.amt > 0 && x.l4 === y.l4 && Math.abs(mins(x.time) - mins(y.time)) <= 15 && Math.abs(x.amt - y.amt) <= 0.25 * Math.max(x.amt, y.amt))
@@ -328,23 +366,29 @@ const Engine = (() => {
         ex.push({ kind, effect: y.amt, row: y, hint });
       }
       // Where an Opera posting is: room and D140 page, for the notes.
-      const loc = x => [x.room ? 'Rm ' + x.room : '', x.page ? 'D140 page ' + x.page : ''].filter(Boolean).join(', ');
+      const loc = x => { const c = checkOf(x); return [c ? `check ${c.no} opened ${c.time}` : '', x.room ? 'Rm ' + x.room : '', x.page ? 'D140 page ' + x.page : ''].filter(Boolean).join(', '); };
       let unverifiable = 0; const priorUsed = new Set();
       for (const x of du) {
         const pb = (x.by ? ` by ${x.by}` : '') + (loc(x) ? ` (${loc(x)})` : '');
         let kind = 'opera', hint = x.amt < 0 ? `Refund posted in Opera${pb}, no refund on any terminal.` : `Posted in Opera${pb}, no card transaction found.`;
         // Charged on an earlier night (that night's export is loaded too) and posted in Opera late, tonight.
-        const pc = prior[dept].filter(z => !priorUsed.has(z) && cents(z.amt) === cents(x.amt));
+        const pc = prior[dept].filter(z => !priorUsed.has(z) && cents(z.amt) === cents(x.amt) && !beforeOpen(x, z));
         const pr = x.l4 ? pc.find(z => z.l4 === x.l4) : (pc.length === 1 ? pc[0] : null);
         const dec = pr ? null : declined[dept].find(z => Math.abs(cents(z.amt)) === Math.abs(cents(x.amt)) && (!x.l4 || !z.l4 || z.l4 === x.l4));
         if (pr) { priorUsed.add(pr); kind = 'prior'; hint = `Charged on ${fmtD(pr.date)} (${pr.tn}, ${pr.time}, ${pr.type} ••${pr.l4}), posted in Opera only tonight${pb}. Nothing to post; it is a late posting. It shows as a variance on both nights' D140s.`; x.prior = pr; }
         else if (dec) { kind = 'declined'; hint = `${x.amt < 0 ? 'Refund' : 'Sale'} declined on ${dec.tn} at ${dec.time}, never approved, but posted in Opera${pb}.`; }
         else if (preauthStyle && dept === 'FO' && x.amt > 0) { kind = "missing"; hint = `Not in this export. Likely a check-out with a pre-auth before ${startTxt}.${x.by ? " Posted by " + x.by + "." : ""}${loc(x) ? " " + loc(x) + "." : ""}`; unverifiable += x.amt; }
+        if (kind === 'opera' && x.replaces) hint += ` It re-posts the ${$(x.replaces.amt)} posted at ${x.replaces.time} on the same check, reversed at ${x.revBy.time}. No card charge of ${$(x.replaces.amt)} or ${$(x.amt)} found for it either. Check the check in Micros before changing Opera.`;
         if (kind === 'opera' && x.amt > 0 && mins(x.time) < 360) hint += ` Posted at ${x.time}, after midnight: often the previous night's charge posted late.${prior[dept].length ? ' No matching charge in the previous night\'s export either, so check it.' : ' Load the previous night\'s export too to confirm.'}`;
         ex.push({ kind, effect: -x.amt, row: x, hint });
       }
       for (const { x, y } of tips) ex.push({ kind: 'tip', effect: y.amt - x.amt, row: y, pair: x, hint: `Tip of ${$(y.grat)} charged on the terminal. Opera has the bill without it (${[$(x.amt), x.by ? 'posted by ' + x.by : '', loc(x)].filter(Boolean).join(', ')}). Post the tip in Opera.` });
-      for (const { x, y } of amountPairs) {
+      for (const { x, y, re } of amountPairs) {
+        if (re) { const p = x.replaces, v = x.revBy, d = y.amt - x.amt;
+          ex.push({ kind: 'amount', effect: d, row: y, pair: x, chain: [p, v], hint: `Opera was changed after the payment: ${$(p.amt)} posted at ${p.time} was reversed at ${v.time}${v.by ? ' by ' + v.by : ''} and re-posted as ${$(x.amt)} at ${x.time} (${loc(x)}). The card was charged ${$(y.amt)} on ${y.tn} at ${y.time}${y.l4 && y.l4 !== '0000' ? `, ${y.type} ••${y.l4}` : ''}. ` + (d > 0
+            ? `Opera is ${$(d)} short. Do NOT reverse the ${$(x.amt)}: it was paid. Find out which amount is right. If the guest owed ${$(y.amt)}, post the ${$(d)} difference in Opera. If they owed ${$(x.amt)}, refund the guest ${$(d)} on the terminal.`
+            : `Opera is ${$(-d)} more than the charge. Find out which amount is right. If the guest owed ${$(y.amt)}, correct the Opera posting to ${$(y.amt)}. If they owed ${$(x.amt)}, charge the guest the ${$(-d)} still owed.`) });
+          continue; }
         const d = y.amt - x.amt, wl = [x.by ? 'posted by ' + x.by : '', loc(x)].filter(Boolean).join(', '), who = wl ? ` (${wl})` : '';
         ex.push({ kind: 'amount', effect: d, row: y, pair: x, hint: d > 0
           ? `Same card ••${y.l4}, same time: charged ${$(y.amt)} on ${y.tn} at ${y.time}, Opera has ${$(x.amt)}${who}. Opera is ${$(d)} short: post the ${$(d)} difference in Opera.`
@@ -353,12 +397,30 @@ const Engine = (() => {
       // A completion shown twice: the pre-auth's own row plus the completion row. Listed only when both are in
       // the same export and the counted one is tonight's (not when one is in another night's export).
       for (const y of dupRows) { const tw = y.dupOf; if (y.file !== tw.file || (tw.offBatch && !tw.later)) continue; ex.push({ kind: 'dup', effect: 0, row: y, hint: `Export shows this completion twice (also ${tw.time}, ${tw.tn}). Counted once.` }); }
-      // A negative Opera posting re-posted at once for a different amount, same room and cashier: a correction
-      // of a posting that is not on tonight's D140 (an earlier night's).
-      for (const e of ex) {
-        const x = e.row; if (e.kind !== 'opera' || x.side !== 'D' || !(x.amt < 0)) continue;
-        const p = ex.find(f => f !== e && (f.kind === 'opera' || f.kind === 'prior') && f.row.side === 'D' && f.row.amt > 0 && f.row.room === x.room && f.row.cashier === x.cashier && Math.abs(mins(f.row.time) - mins(x.time)) <= 10);
-        if (p) { e.kind = 'correction'; e.pairD = p.row; e.hint = `Correction${x.by ? ' by ' + x.by : ''}: ${$(x.amt)} at ${x.time}, re-posted as ${$(p.row.amt)} at ${p.row.time} (${loc(x)}). The ${$(-x.amt)} it reverses is not on tonight's D140, so it was posted on an earlier night. Nothing to post.`; }
+      // A negative Opera posting with a re-post for another amount on the same check (or same room and cashier),
+      // where the posting it reverses is NOT on tonight's D140 (tonight's own reversals were paired before matching).
+      // Shown as ONE item: what Opera lost or gained tonight. Never split into "nothing to post" + "posted, no card":
+      // staff reversed the re-post on 1 Dec 2026 because of that. Which amount the guest really paid is only known from
+      // the earlier night's export (26 Nov: the re-post was the right amount), so without
+      // it the hint gives both cases and says never to reverse the re-post.
+      for (const e of [...ex]) {
+        const x = e.row; if (e.kind !== 'opera' || x.side !== 'D' || !(x.amt < 0) || !ex.includes(e)) continue;
+        const p = ex.find(f => f !== e && (f.kind === 'opera' || f.kind === 'prior') && f.row.side === 'D' && f.row.amt > 0 && sameCheck(f.row, x) && Math.abs(mins(f.row.time) - mins(x.time)) <= 10);
+        if (!p) continue;
+        const onTonight = d.some(z => z !== x && z.amt > 0 && cents(z.amt) === -cents(x.amt) && sameCheck(z, x));
+        const rev = -x.amt, rp = p.row.amt, diff = +(rev - rp).toFixed(2), was = onTonight ? 'It reverses ' + $(rev) + ' that is also on tonight\'s D140 (more than one reversal on this check).' : 'The ' + $(rev) + ' it reverses is not on tonight\'s D140, so it was posted on an earlier night.';
+        e.kind = 'correction'; e.pairD = p.row;
+        const head = `Correction${x.by ? ' by ' + x.by : ''}: ${$(x.amt)} at ${x.time}, re-posted as ${$(rp)} at ${p.row.time} (${loc(x)}). ${was} `;
+        if (p.kind === 'prior') { e.ok = true; e.hint = head + 'The re-post matches a charge from an earlier night. Nothing to post.'; continue; }
+        ex.splice(ex.indexOf(p), 1); e.effect = -(x.amt + rp);
+        if (!cents(diff)) { e.ok = true; e.hint = head + 'Same amount re-posted. Nothing to post.'; continue; }
+        // Which amount did the guest pay? Only the earlier night's export can say (if it is loaded, its charges are in prior).
+        const paid = prior[dept].filter(z => !priorUsed.has(z) && (!p.row.l4 || !z.l4 || z.l4 === p.row.l4) && !beforeOpen(x, z));
+        const pRp = paid.find(z => cents(z.amt) === cents(rp)), pRev = !pRp && paid.find(z => cents(z.amt) === cents(rev));
+        const tonight = `Tonight's D140 is ${$(Math.abs(diff))} ${diff > 0 ? 'lower' : 'higher'} because of it. `;
+        if (pRp) { priorUsed.add(pRp); e.ok = true; e.hint = head + tonight + `The card was charged ${$(rp)} on ${fmtD(pRp.date)} (${pRp.tn}, ${pRp.time}, ${pRp.type} ••${pRp.l4}), so this fixed an earlier wrong posting. Opera is right now. Nothing to post.`; continue; }
+        if (pRev) { priorUsed.add(pRev); e.hint = head + tonight + `The card was charged ${$(rev)} on ${fmtD(pRev.date)} (${pRev.tn}, ${pRev.time}, ${pRev.type} ••${pRev.l4}), so Opera now has ${$(Math.abs(diff))} ${diff > 0 ? 'less' : 'more'} than was paid. Do NOT reverse the ${$(rp)}. Find out which amount is right: ${diff > 0 ? `post the ${$(diff)} difference in Opera, or refund the guest ${$(diff)} if ${$(rp)} was the right price` : `charge the guest the ${$(-diff)}, or correct the Opera posting back to ${$(rev)}`}.`; continue; }
+        e.hint = head + tonight + `Usually this fixes an earlier wrong posting. Do NOT reverse the ${$(rp)}. Check what the card was charged on the earlier night before changing Opera: if it was ${$(rp)}, Opera is right now and there is nothing to post; if it was ${$(rev)}, Opera now has ${$(Math.abs(diff))} ${diff > 0 ? 'less' : 'more'} than was paid. Load that night's export too and the app checks it for you.`;
       }
       // Later D140s (audit done a few days late): find what was posted, reversed or completed afterwards.
       const fu = F[dept], fuUsed = new Set();
@@ -381,7 +443,7 @@ const Engine = (() => {
         }
       }
       // Explained, nothing to post: posted or reversed on a later D140, a day-late posting, or a correction.
-      for (const e of ex) if (e.late || e.kind === 'prior' || e.kind === 'correction') e.settled = true;
+      for (const e of ex) if (e.late || e.kind === 'prior' || (e.kind === 'correction' && e.ok)) e.settled = true;
       ex.sort((a, b) => (a.kind === 'missing') - (b.kind === 'missing') || Math.abs(b.effect) - Math.abs(a.effect));
 
       const terms = [...new Set(counted.map(r => r.term))].sort();
